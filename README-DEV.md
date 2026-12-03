@@ -44,14 +44,15 @@
 
 | 想改的东西 | 改哪个文件 | 怎么生效 |
 |---|---|---|
-| 球的颜色、大小、面板圆角、按钮、字体、图标、条目排版 | `resources/ball.ps1` | 跑 `deploy.cmd`；宿主几秒内重启球进程，**不必重启 DSH Desktop** |
-| 面板/球的**配色**（跟随 DSH 深/浅主题） | `resources/ball.ps1` 里的 `$script:ThemeMapDark` / `$script:ThemeMapLight` | 同上；想手动固定主题就在球的运行目录放 `theme.json`（`{"theme":"light"}` 或 `{"theme":"dark"}`），3 秒内球会自己重启换色 |
-| 状态怎么算、哪些会话进面板、条目里有什么、输入框锁、出错「知道了」的口径 | `lib/session-ball.js` | 跑 `deploy.cmd` 后**必须完全退出并重启 DSH Desktop**（宿主有 ESM 缓存，热重载不换模块） |
+| 球的颜色、大小、面板圆角、按钮、字体、图标、条目排版 | `resources/ball-v2.ps1`（生产默认 v2；回滚引擎才是 `resources/ball.ps1`） | 跑 `deploy.cmd`；宿主几秒内重启球进程，**不必重启 DSH Desktop** |
+| 面板/球的**配色**（跟随 DSH 深/浅主题） | `resources/ball-v2.ps1` 里的 `$script:ThemeMapDark` / `$script:ThemeMapLight` | 同上；想手动固定主题就在球的运行目录放 `theme.json`（`{"theme":"light"}` 或 `{"theme":"dark"}`），3 秒内球会自己重启换色 |
+| 球怎么置顶（z 序看门狗、被别的窗口盖住后拉回置顶带） | `resources/ball-v2.ps1` 里的 `Set-BallTopmost` / `Test-BallCovered` / `Assert-BallTopmost` | 同上；改完看 `ball-v2.log` 里的 `topmost band lost ... re-asserted` |
+| 状态怎么算、哪些会话进面板、条目里有什么、输入框锁、出错「知道了」的口径 | `lib/floating-ball-v2.js`（v2 宿主；回滚引擎是 `lib/session-ball-upstream.js`） | 跑 `deploy.cmd` 后**必须完全退出并重启 DSH Desktop**（宿主有 ESM 缓存，热重载不换模块） |
 | 球直径、不透明度、面板宽高、有提问时是否自动摊开 | profile 的 `cordis.patch.yml` 里 `session-ball` 块 | 改完等宿主热重载（或重启 Desktop） |
 
-- `resources/ball.ps1` **必须保持纯 ASCII**：Windows PowerShell 5.1 在文件没有 BOM 时按 ANSI 解码 `.ps1`，
+- 球脚本 **必须保持纯 ASCII**：Windows PowerShell 5.1 在文件没有 BOM 时按 ANSI 解码 `.ps1`，
   中文会乱码。球上的每一句中文文案都是宿主在 `state-<n>.json` 里送进来的，不是写死在脚本里。
-- 改了 `resources/ball.ps1` 之后不要用记事本另存为 ANSI/UTF-8-BOM，否则中文与换行都会出问题；
+- 改了球脚本之后不要用记事本另存为 ANSI/UTF-8-BOM，否则中文与换行都会出问题；
   本仓库 `.gitattributes` 已把换行统一成 LF（LF 的 `.ps1` 在 PowerShell 里可直接运行）。
 
 ---
@@ -74,12 +75,15 @@ node deploy.mjs --no-restart     # ④ 只复制，不动球
 2. 把 profile 里的旧版本整份备份到 `backups/<时间戳>/dsh-floating-ball/`；
 3. 复制 `package.json / cordis.patch.yml / README.md / LICENSE / icon.svg / lib / resources`；
 4. 确认 profile 的 `dependencies` 与 `dsh.profile.bundles` 里有这个包（只补缺失，不改已有版本号）；
-5. `resources/ball.ps1` 有变化时，用 `tools/restart-ball.ps1` 结束球进程 —— 宿主每一拍都在盯这个子进程，
-   它一消失就（约 2 秒内）用**当前**的 `ball.ps1` 重新拉起，**不需要重启 DSH Desktop**；
-   拉起后再核对运行目录里出现的 `<sha1-12>-ball.ps1` 名字，确认跑的就是这次部署的内容。
+5. 球脚本（`resources/ball-v2.ps1`，回滚引擎则是 `resources/ball.ps1`）有变化时，用 `tools/restart-ball.ps1`
+   结束球进程 —— 宿主每一拍都在盯这个子进程，它一消失就（约 2 秒内）重新拉起，**不需要重启 DSH Desktop**。
+   注意旧版宿主只在挂载时物化一次脚本、并把物化路径缓存在内存里，所以 deploy 会先把运行目录里已有的
+   `<sha1-12>-ball-v2.ps1` 覆盖成本次部署的内容；拉起后核对运行目录里脚本的 sha1 是否等于本次部署内容，
+   并等 `ball-v2.log`（回滚引擎是 `ball.log`）里出现新的启动行。
 
-**部署前预检**：`deploy.mjs` 会先检查 `resources/ball.ps1` —— 必须纯 ASCII、XAML 注释里不能出现
-`--`（也不能以 `-` 结尾）；不通过就直接退出、一个文件都不复制（这两个错误都曾让球启动即退出）。
+**部署前预检**：`deploy.mjs` 会先检查 `resources/` 下每个球脚本（`ball-v2.ps1` 与 `ball.ps1`）——
+必须纯 ASCII、XAML 注释里不能出现 `--`（也不能以 `-` 结尾）；不通过就直接退出、一个文件都不复制
+（这两个错误都曾让球启动即退出）。
 
 **权限提醒**：它要写 `%USERPROFILE%\.dsh\...`、还要结束球进程。DSH 会话里的沙箱默认是 workspace-write，
 这两件事都做不了，需要危险全权限；最省事的是直接双击 `deploy.cmd`（在沙箱之外运行）。

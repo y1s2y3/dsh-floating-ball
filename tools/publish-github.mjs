@@ -23,7 +23,7 @@ import { fileURLToPath } from 'node:url'
 const OWNER = 'y1s2y3'
 const NAME = 'dsh-floating-ball'
 const BRANCH = 'main'
-const VERSION = 'v1.0.3'
+const VERSION = 'v1.0.4'
 const ROOT = path.dirname(path.dirname(fileURLToPath(import.meta.url)))
 
 const token = process.env.GH_TOKEN || (() => {
@@ -98,7 +98,15 @@ console.log('blobs uploaded:', treeItems.length)
 // 3) tree + commit
 const tree = await must('POST', `/repos/${OWNER}/${NAME}/git/trees`, { tree: treeItems })
 const commit = await must('POST', `/repos/${OWNER}/${NAME}/git/commits`, {
-  message: `release: ${VERSION} — 新宿主/新面板转生产，包名回归 dsh-session-ball-plugin\n\n- 生产引擎 v2：自研宿主 + 新球/新面板；旧版仅保留 engine: upstream 回滚\n- 面板：头部待处理胶囊、按内容自适应高度并支持滚动、发送/审批/多题作答、新会话\n- 球：悬停鲸鱼游动、点击手光标、橙色待审批、交叉淡入、拖动流畅度对齐原版\n- 修复：首次点击被吞、点输入框重启、发送 target 为空被静默丢弃、启动位置偏移\n- 原版插件逐字备份到 legacy/dsh-session-ball-plugin-original\n- 生产说明与回滚步骤见 docs/PRODUCTION.md`,
+  message: `release: ${VERSION} — 修复「浮球被其他应用挡住」（置顶带看门狗）
+
+- 根因：Windows 的“置顶”是置顶带（band）而不是属性；窗口可保住 WS_EX_TOPMOST 位却掉出带里，
+  被最大化窗口盖住且不会自己回来。v2 重写时丢了上游引擎的看门狗与“改窗口样式后重设”的逻辑
+- ball-v2.ps1：每次改窗口扩展样式后立刻 SetWindowPos(HWND_TOPMOST)；加回 1.5s z 序看门狗
+  （只在“可见且非置顶的窗口”压在球上方时拉回，不跟别的置顶窗互抢），修复时写 ball-v2.log
+- floating-ball-v2.js：每次拉起球都重新物化脚本，修“改脚本重启仍是旧脚本”的缓存坑
+- deploy.mjs：v2 感知（两脚本预检、重启后按 sha1 核对内容、轮询新的启动行、覆盖旧宿主缓存的物化文件）
+- 版本 1.0.4` ,
   tree: tree.sha,
   parents: [refSha]
 })
@@ -115,7 +123,7 @@ if (tagRef.status === 200) {
 } else {
   const tagObject = await must('POST', `/repos/${OWNER}/${NAME}/git/tags`, {
     tag: VERSION,
-    message: `dsh-session-ball-plugin ${VERSION}：生产版（新宿主/新面板 + 原版备份）`,
+    message: `dsh-floating-ball ${VERSION}：修复置顶（topmost band 看门狗 + 部署链路）`,
     object: commit.sha,
     type: 'commit'
   })
@@ -127,20 +135,28 @@ if (tagRef.status === 200) {
 const releaseBody = [
   '**非官方 · 社区自制**（与 DeepSeek / DeepSeek Harness 官方无关）。',
   '',
-  '**v1.0.1 起为生产版**：包名定为 `dsh-floating-ball`（与 GitHub 仓库同名），',
-  '原版插件已逐字备份到 `legacy/dsh-session-ball-plugin-original/`。',
-  '',
   'Windows 置顶悬浮球：所有会话的整体状态一眼可见 —— 几个在跑、谁在等你、有没有出错；**只要有会话在输出，',
   '球就是蓝色并缓慢呼吸，安静下来就是跑完了**。展开面板后每条会话自带输入框与卡片，可以直接在球上回话、',
   '批准、答问题、开新会话。',
   '',
-  '### 本版亮点（v1.0.0 → v1.0.3）',
-  '- 包名最终定为 `dsh-floating-ball`（与仓库同名），`dsh plugin add github:y1s2y3/dsh-floating-ball` 一条命令可用\n- 合规：上游 MIT 归属与衍生版权齐全、README 隐私说明、日志不再记录消息正文\n- **新宿主 + 新面板转生产**（engine v2 为默认，`engine: upstream` 仅作回滚）',
-  '- 面板：头部「N 个待审批」橙色胶囊；高度按内容自适应、超过上限可滚动；发送 / 审批 / 多题分步作答 / 新会话',
-  '- 球：鼠标悬停鲸鱼游动（摇摆 + 浮动 + 气泡呼吸）、点击手光标、待审批橙色（错误仍为红色）',
-  '- 开关面板交叉淡入、拖动流畅度对齐原版（移动不夹紧、松手夹紧、拖动暂停轮询）',
-  '- 修复：首次点击被吞、点击输入框导致球进程重启、球上发送 target 为空被静默丢弃、启动位置偏移/半屏出界',
-  '- 原版插件逐字备份（`legacy/dsh-session-ball-plugin-original/`），回滚步骤见 `docs/PRODUCTION.md`',
+  '### 本版修复（v1.0.3 → v1.0.4）',
+  '- **修「球被其他应用挡住」**：Windows 的“置顶”是置顶带（band）而不是一个属性 —— 窗口可以保住',
+  '  `WS_EX_TOPMOST` 位却掉出带里，这时它就是个普通窗口，会被最大化窗口盖住，而且不会自己回来。',
+  '  v2 重写时丢了上游引擎的补救逻辑，本次加回：每次改窗口扩展样式后立刻 `SetWindowPos(HWND_TOPMOST)`，',
+  '  外加 1.5 秒 z 序看门狗（只在“可见且非置顶的窗口”压在球上方时才拉回，不跟别的置顶窗互抢），',
+  '  修复时往 `ball-v2.log` 写一行 `topmost band lost ... re-asserted`。',
+  '- **开合/拖动前先重设置顶，看门狗 0.7 秒**：丢带后的修复不再延迟一秒才跳回来（延迟修复本身会被看成“闪一下”）。',
+  '- **部署链路**：宿主每次拉起球都重新物化脚本（此前只在插件挂载时物化一次并缓存路径，',
+  '  “改脚本 → 重启球”实际跑的还是旧脚本）；`deploy.mjs` 支持 v2 脚本，并按 sha1 核对运行目录里的内容。',
+  '- **边界**：别的置顶窗口（任务管理器置顶、部分播放器小窗等）仍可在球上方；全屏独占（游戏 / PPT 放映）',
+  '  与 UAC 安全桌面会盖住任何置顶窗，这是系统行为，看门狗不参与。',
+  '',
+  '### 历史版本（v1.0.0 → v1.0.3）',
+  '- 包名定为 `dsh-floating-ball`（与仓库同名），`dsh plugin add github:y1s2y3/dsh-floating-ball` 一条命令可用',
+  '- 新宿主 + 新面板转生产（engine v2 默认，`engine: upstream` 仅作回滚）；面板待审批胶囊、按内容自适应高度、发送 / 审批 / 多题作答 / 新会话',
+  '- 球：悬停鲸鱼游动、点击手光标、待审批橙色、开关面板交叉淡入、拖动流畅度对齐原版',
+  '- 修复：首次点击被吞、点击输入框导致球进程重启、球上发送 target 为空被静默丢弃、启动位置偏移 / 半屏出界',
+  '- 合规：上游 MIT 归属与衍生版权齐全、README 隐私说明、日志不再记录消息正文',
   '',
   '### 安装',
   '在 DSH Desktop 内置终端里：',
@@ -157,14 +173,14 @@ const existingRelease = await api('GET', `/repos/${OWNER}/${NAME}/releases/tags/
 let release
 if (existingRelease.status === 200) {
   release = await must('PATCH', `/repos/${OWNER}/${NAME}/releases/${existingRelease.body.id}`, {
-    name: `${VERSION} · 生产版（新宿主/新面板）`,
+    name: `${VERSION} · 置顶修复（球被其他应用挡住）`,
     body: releaseBody
   })
   console.log('release updated:', release.html_url)
 } else {
   release = await must('POST', `/repos/${OWNER}/${NAME}/releases`, {
     tag_name: VERSION,
-    name: `${VERSION} · 生产版（新宿主/新面板）`,
+    name: `${VERSION} · 置顶修复（球被其他应用挡住）`,
     body: releaseBody,
     draft: false,
     prerelease: false

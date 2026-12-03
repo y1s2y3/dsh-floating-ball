@@ -44,6 +44,27 @@ public static extern int SetWindowLong(System.IntPtr hWnd, int index, int newSty
 public static extern System.IntPtr GetForegroundWindow();
 [System.Runtime.InteropServices.DllImport("user32.dll")]
 public static extern bool SetForegroundWindow(System.IntPtr hWnd);
+[System.Runtime.InteropServices.DllImport("user32.dll")]
+public static extern bool IsWindowVisible(System.IntPtr hWnd);
+[System.Runtime.InteropServices.DllImport("user32.dll")]
+public static extern System.IntPtr GetWindow(System.IntPtr hWnd, uint uCmd);
+[System.Runtime.InteropServices.DllImport("user32.dll", EntryPoint = "GetWindowThreadProcessId")]
+private static extern uint QueryWindowProcessId(System.IntPtr hWnd, out uint processId);
+[System.Runtime.InteropServices.DllImport("user32.dll", SetLastError = true)]
+public static extern bool SetWindowPos(System.IntPtr hWnd, System.IntPtr hWndInsertAfter, int X, int Y, int cx, int cy, uint uFlags);
+// The pid behind a window handle: the z-order walk has to tell OUR OWN windows (the target
+// picker lives in this very process and may sit above the ball on purpose) from somebody else's.
+public static uint WindowProcessId(System.IntPtr hWnd) {
+  uint processId = 0;
+  QueryWindowProcessId(hWnd, out processId);
+  return processId;
+}
+// HWND_TOPMOST is the pseudo-handle -1, and a topmost window is put back into the topmost
+// BAND only by SetWindowPos (see Assert-BallTopmost). The cast lives here because a
+// PowerShell 5.1 script has no clean way to write that literal.
+public static bool PutOnTopmostBand(System.IntPtr hWnd) {
+  return SetWindowPos(hWnd, new System.IntPtr(-1), 0, 0, 0, 0, 0x0002u | 0x0001u | 0x0010u);
+}
 [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential)]
 public struct NativePoint { public int X; public int Y; }
 '@
@@ -483,6 +504,63 @@ function Get-BallHwnd {
   return $script:BallHwnd
 }
 
+# ---------------------------------------------------------------------------
+# The topmost BAND: why the ball can end up behind other applications
+# ---------------------------------------------------------------------------
+
+# `Topmost="True"` in the XAML is applied once, when the window is created. It is not a
+# standing promise: on Windows "always on top" is a BAND, not a property, and a window keeps
+# the WS_EX_TOPMOST style bit AFTER it has been pushed out of that band. Measured on this
+# machine: bit set, IsWindowVisible true, and the ball 47 windows down the z-order, covered by
+# a maximised non-topmost window -- the user's "the ball is hidden by other applications".
+# Only SetWindowPos(HWND_TOPMOST) puts a window back into the band, so the ball re-asserts it
+# in two places: right after every ex-style write (toggling WS_EX_NOACTIVATE is what takes it
+# out in the first place) and from a 1.5 s watchdog that asks the z-order whether a VISIBLE,
+# NON-TOPMOST window sits above it.
+$GWL_EXSTYLE = -20
+$WS_EX_TOPMOST = 0x00000008
+# GW_HWNDPREV = the window ABOVE ours in the z-order.
+$GW_HWNDPREV = 3
+# 0 = "check on the next tick": the first check happens right after the ball is up.
+$script:NextTopmostCheck = 0
+
+function Set-BallTopmost {
+  $hwnd = Get-BallHwnd
+  if ($hwnd -eq [IntPtr]::Zero) { return }
+  [void][DshBallV2.Native]::PutOnTopmostBand($hwnd)
+}
+
+# Is a visible, non-topmost window of ANOTHER process above ours? Every topmost window
+# precedes every non-topmost one, so walking up to the first visible window answers exactly
+# that -- and in the healthy case the walk stops after a step or two. Invisible helpers (the
+# IME/TSF windows and the WPF parking window) and this process's own VISIBLE windows are
+# skipped: taking one of them for a cover would re-assert on every tick.
+function Test-BallCovered {
+  $hwnd = Get-BallHwnd
+  if ($hwnd -eq [IntPtr]::Zero) { return $false }
+  $handle = [DshBallV2.Native]::GetWindow($hwnd, $GW_HWNDPREV)
+  $steps = 0
+  while ($handle -ne [IntPtr]::Zero -and $steps -lt 512) {
+    $steps++
+    if ([DshBallV2.Native]::IsWindowVisible($handle)) {
+      if ([DshBallV2.Native]::WindowProcessId($handle) -ne $PID) {
+        $style = [DshBallV2.Native]::GetWindowLong($handle, $GWL_EXSTYLE)
+        if (($style -band $WS_EX_TOPMOST) -eq 0) { return $true }
+      }
+    }
+    $handle = [DshBallV2.Native]::GetWindow($handle, $GW_HWNDPREV)
+  }
+  return $false
+}
+
+# Deliberately conditional: an unconditional re-assert on a timer would also drag the ball
+# above OTHER topmost windows on every tick, which is not this plugin's call to make.
+function Assert-BallTopmost {
+  if (-not (Test-BallCovered)) { return }
+  Set-BallTopmost
+  Write-BallLog 'topmost band lost (a visible non-topmost window was above the ball); re-asserted'
+}
+
 # WS_EX_NOACTIVATE: clicks go straight to the button instead of first activating the window.
 # A text box needs the keyboard, so focus temporarily drops the style and activates the window.
 function Set-BallNoActivate {
@@ -495,6 +573,10 @@ function Set-BallNoActivate {
   if ($On) { $style = $style -bor $NOACTIVATE -bor $TOOLWINDOW }
   else { $style = $style -band (-bnot $NOACTIVATE) }
   [void][DshBallV2.Native]::SetWindowLong($hwnd, -20, $style)
+  # The ex-style write above is what leaves the ball out of the topmost band: the bit survives
+  # the write, the band does not. Put it back on the same call; the 1.5 s watchdog keeps it
+  # there for the writes that happen inside Windows (activation of another app, z-order churn).
+  Set-BallTopmost
   $script:NoActivateOn = $On
 }
 
@@ -1729,6 +1811,10 @@ function Apply-State {
 
 # --------------------------------------------------------------------------- input
 function Expand-Panel {
+  # Put the window back into the topmost band BEFORE it grows: a demoted ball that only gets
+  # repaired by the clock watchdog would visibly jump/resize out of order a moment later, which
+  # reads as the panel "flashing". Doing it while the window is still the small ball is invisible.
+  Set-BallTopmost
   # Build the entries BEFORE the panel is measured: otherwise the panel opens with the previous
   # (empty) content height and grows on the next state tick, which reads as a flash.
   if ($null -ne $script:State) {
@@ -1740,6 +1826,7 @@ function Expand-Panel {
   Write-BallAction @{ kind = 'expanded'; expanded = $true }
 }
 function Collapse-Panel {
+  Set-BallTopmost
   Disable-BallKeyboard
   Apply-Shape $false
   Write-BallAction @{ kind = 'expanded'; expanded = $false }
@@ -1815,6 +1902,9 @@ $window.Add_MouseLeftButtonUp({
     [void]$body.ReleaseMouseCapture(); [void]$ballView.ReleaseMouseCapture(); [void]$panelHeader.ReleaseMouseCapture()
     if ($script:DragMoved) {
       [void](Move-IntoVirtualScreen)
+      # A drag ends with the ball still under the cursor; re-assert here too so a band left
+      # behind at drag start is not repaired late (that repair is a visible jump).
+      Set-BallTopmost
       $reportLeft = $window.Left
       if ($script:Expanded) { $reportLeft = $window.Left + $window.Width - ($script:BallSize + 50) }
       Write-BallAction @{ kind = 'pos'; x = [math]::Round($reportLeft, 1); y = [math]::Round($window.Top, 1) }
@@ -1835,6 +1925,23 @@ $watchdog.Add_Tick({
   try {
     if (-not $script:Dragging -and (-not $poll.IsEnabled)) { $poll.Start() }
   } catch { }
+  # Topmost band watchdog: a cheap z-order walk that repairs the ball only when a visible,
+  # non-topmost window is actually above it (see Assert-BallTopmost). 0.7 s, not 1.5 s: a
+  # repair is a visible z-order jump, so it has to land inside the same animation beat rather
+  # than a second later. Stopwatch timestamps, NOT [Environment]::TickCount64 -- measured empty
+  # on this Windows PowerShell 5.1 (CLR 4.x), which silently disabled the first version.
+  try {
+    $now = [System.Diagnostics.Stopwatch]::GetTimestamp()
+    if ($now -ge $script:NextTopmostCheck) {
+      $script:NextTopmostCheck = $now + [long](700 * [System.Diagnostics.Stopwatch]::Frequency / 1000)
+      Assert-BallTopmost
+    }
+  } catch {
+    if (-not $script:TopmostErrorLogged) {
+      $script:TopmostErrorLogged = $true
+      try { Write-BallLog ('topmost watchdog error: ' + $_.Exception.Message) } catch { }
+    }
+  }
 })
 $watchdog.Start()
 

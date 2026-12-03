@@ -155,9 +155,10 @@
 # into the band. The bit can stay set while the band is lost (measured: the ball
 # 58 windows down the z-order, alive, visible, on screen and completely covered by
 # a maximised browser — the user's "the ball disappeared after a while"). The ball
-# therefore carries a watchdog: every 1.5s it walks the z-order upwards from its
+# therefore carries a watchdog: every 0.7s it walks the z-order upwards from its
 # own window and, only if a VISIBLE window without the topmost bit is above it,
-# re-asserts HWND_TOPMOST and writes one line to ball.log. It never fires for
+# re-asserts HWND_TOPMOST and writes one line to the ball log. It also re-asserts
+# right before the window grows or shrinks (opening/closing the panel). It never fires for
 # another topmost window (that one has the right to be there) and it never fires
 # while the ball is fine.
 #
