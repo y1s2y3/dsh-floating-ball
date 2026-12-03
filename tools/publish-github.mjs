@@ -182,14 +182,14 @@ const existingRelease = await api('GET', `/repos/${OWNER}/${NAME}/releases/tags/
 let release
 if (existingRelease.status === 200) {
   release = await must('PATCH', `/repos/${OWNER}/${NAME}/releases/${existingRelease.body.id}`, {
-    name: `${VERSION} · 置顶修复（球被其他应用挡住）`,
+    name: `${VERSION} · 过渡动效 / 运行中稳定排序 / 纸飞机发送图标`,
     body: releaseBody
   })
   console.log('release updated:', release.html_url)
 } else {
   release = await must('POST', `/repos/${OWNER}/${NAME}/releases`, {
     tag_name: VERSION,
-    name: `${VERSION} · 置顶修复（球被其他应用挡住）`,
+    name: `${VERSION} · 过渡动效 / 运行中稳定排序 / 纸飞机发送图标`,
     body: releaseBody,
     draft: false,
     prerelease: false
