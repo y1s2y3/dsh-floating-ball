@@ -328,6 +328,10 @@ $script:Unread = @{}
 $script:SectionViews = @{}
 $script:CardAnswerState = @{}
 $script:EntryHashes = @{}
+# Display slot per running turn (see Sync-Entries): assigned once when a turn starts, so rows do
+# not jump around while the host keeps re-sorting by "last activity".
+$script:TurnStartSeq = @{}
+$script:NextTurnSeq = 0
 $script:LayoutSignature = ''
 $script:ContentDirty = $false
 # Display strings come from the state document; these are ASCII fallbacks.
@@ -709,11 +713,24 @@ function Move-IntoVirtualScreen {
   return $moved
 }
 
-# A short fade after every shape change. The single-window architecture cannot avoid one composited
-# frame while the window is resized; a ~110ms fade makes that frame invisible (and reads as an
-# intentional open/close animation instead of a flash).
+# Opening/closing swaps the content of ONE window and changes its size. Two things have to be
+# animated so the swap reads as a transition instead of a flash:
+#
+#  * the VIEWS cross-fade (ball fades out while the panel fades in, and the reverse on close);
+#  * the WINDOW itself fades in from (and out to) fully transparent around the resize. DWM
+#    composites the resize of a layered window in one frame, and no ordering of Visible/Hidden
+#    inside it can remove that frame -- but a frame of a window whose alpha is 0 is simply not
+#    on screen. The window is therefore transparent while it changes size and fades in with the
+#    new content, which is also the "smooth" part of the transition.
+#
+# $script:WindowTargetOpacity is the opacity the state document asks for (Window.Opacity is
+# animated, so Apply-State must not write it while a fade is running).
 $script:CrossFade = $null
 $script:ClosingAnchor = $null
+$script:WindowTargetOpacity = 1.0
+$script:WindowFading = $false
+$script:WindowFadeHoldTo = 1.0
+$script:CollapseFading = $false
 
 # The ball and the panel live in one window, so opening/closing is an instant content swap. A
 # cross-fade (ball fades out while the panel fades in, and the reverse on close) is what makes
@@ -743,6 +760,48 @@ function Stop-CrossFade {
   $panelView.BeginAnimation([System.Windows.UIElement]::OpacityProperty, $null)
 }
 
+# A window-level fade. -Hold keeps the window at the target value when the animation ends (used by
+# the collapse, where the resize must happen while the window is invisible and the fade back in
+# starts only after it); without -Hold the window ends at the opacity the state document asks for.
+# Render/preview runs are stills and must not animate.
+function Set-WindowFade {
+  param([double]$To, [int]$Milliseconds, [switch]$Hold)
+  $clamp = [math]::Max(0.0, [math]::Min(1.0, $To))
+  if ($Preview -or $env:DSH_BALL_RENDER) {
+    $window.BeginAnimation([System.Windows.Window]::OpacityProperty, $null)
+    $window.Opacity = $clamp
+    return
+  }
+  $script:WindowFadeHoldTo = if ($Hold) { $clamp } else { $script:WindowTargetOpacity }
+  $script:WindowFading = $true
+  $anim = New-Object System.Windows.Media.Animation.DoubleAnimation
+  $anim.From = [double]$window.Opacity
+  $anim.To = $clamp
+  $anim.Duration = New-Object System.Windows.Duration ([TimeSpan]::FromMilliseconds([math]::Max(1, $Milliseconds)))
+  $ease = New-Object System.Windows.Media.Animation.QuadraticEase
+  $ease.EasingMode = [System.Windows.Media.Animation.EasingMode]::EaseOut
+  $anim.EasingFunction = $ease
+  $anim.Add_Completed({
+    try {
+      $script:WindowFading = $false
+      $window.BeginAnimation([System.Windows.Window]::OpacityProperty, $null)
+      $window.Opacity = [double]$script:WindowFadeHoldTo
+    } catch { }
+  })
+  $window.BeginAnimation([System.Windows.Window]::OpacityProperty, $anim)
+}
+
+# Force the dispatcher to actually produce a frame. Used to commit the invisible (alpha 0) frame
+# that carries the resize before the window fades back in.
+function Invoke-BallRender {
+  try {
+    [System.Windows.Threading.Dispatcher]::CurrentDispatcher.Invoke(
+      [System.Windows.Threading.DispatcherPriority]::Render,
+      [System.Action]{}
+    )
+  } catch { }
+}
+
 function Complete-CrossFade {
   $script:CrossFade = $null
   if ($script:CrossFadeOpening) {
@@ -752,6 +811,13 @@ function Complete-CrossFade {
     $panelView.Opacity = 1.0
   } else {
     $ballSize = $script:BallSize
+    # The window has already been faded out by Apply-Shape (CollapseFading): resize it while it is
+    # invisible, commit that frame, then fade the ball back in. This is what removes the one
+    # composited resize frame that used to show as a flash.
+    if ($script:CollapseFading) {
+      $window.BeginAnimation([System.Windows.Window]::OpacityProperty, $null)
+      $window.Opacity = 0.0
+    }
     $window.Width = $ballSize + 50
     $window.Height = $ballSize + 50
     $root.Width = $window.Width
@@ -768,6 +834,11 @@ function Complete-CrossFade {
     $script:CollapsedAnchor = $null
 $script:FirstPositionPending = $true
     [void](Move-IntoVirtualScreen)
+    if ($script:CollapseFading) {
+      $script:CollapseFading = $false
+      Invoke-BallRender
+      Set-WindowFade $script:WindowTargetOpacity 130
+    }
   }
 }
 
@@ -820,6 +891,9 @@ function Apply-Shape {
   param([bool]$Expanded)
   $ballSize = $script:BallSize
   $oldWidth = $window.Width
+  # The first shape (startup) is painted instantly: a fade would show the ball travelling to the
+  # remembered spot before the panel arrives.
+  $instant = $script:FirstShape
   $script:Expanded = $Expanded
 
   if ($Expanded) {
@@ -835,7 +909,22 @@ function Apply-Shape {
     $newWidth = $script:PanelWidth + 32
     $newHeight = $height + 32
     $panelView.Visibility = 'Hidden'
-    # resize while only the (transparent) window grows - both views stay faded out for this step
+    # Nothing of the resize may be seen: the window goes fully transparent for the size change and
+    # fades in with the panel (Set-WindowFade). The ball view is pinned to the screen spot it
+    # already occupies, otherwise it is laid out in the middle of the grown window for one frame.
+    if (-not $instant) {
+      # Raise the fade guard BEFORE the window is made transparent: Invoke-BallRender below pumps
+      # the dispatcher, and a state tick landing there would write Window.Opacity straight back to
+      # the target (the panel would then pop in with no fade).
+      $script:WindowFading = $true
+      $window.BeginAnimation([System.Windows.Window]::OpacityProperty, $null)
+      $window.Opacity = 0.0
+    }
+    $ballView.HorizontalAlignment = 'Left'
+    $ballView.VerticalAlignment = 'Top'
+    $ballView.Width = $oldWidth
+    $ballView.Height = $oldWidth
+    $ballView.Margin = New-Object System.Windows.Thickness -ArgumentList @(($newWidth - $oldWidth), 0, 0, 0)
     $window.Width = $newWidth
     $window.Height = $newHeight
     $window.Left = $ballLeft + $oldWidth - $newWidth
@@ -851,7 +940,15 @@ function Apply-Shape {
     Set-BallViewInWindow $ballLeft $ballTop $oldWidth
     $ballView.Visibility = 'Visible'
     $ballView.Opacity = 1.0
-    Invoke-CrossFade $true
+    if ($instant) {
+      Invoke-CrossFade $true
+      $window.Opacity = $script:WindowTargetOpacity
+    } else {
+      # commit the invisible frame carrying the resize, THEN fade in while the views cross-fade
+      Invoke-BallRender
+      Invoke-CrossFade $true
+      Set-WindowFade $script:WindowTargetOpacity 150
+    }
   } else {
     $ballView.Width = $ballSize
     $ballView.Height = $ballSize
@@ -869,6 +966,10 @@ function Apply-Shape {
     $ballView.Opacity = 0.0
     $panelView.Visibility = 'Visible'
     $panelView.Opacity = 1.0
+    # Fade the whole window out while the views cross-fade; Complete-CrossFade then resizes the
+    # (fully transparent) window and fades the ball back in.
+    $script:CollapseFading = -not $instant
+    if ($script:CollapseFading) { Set-WindowFade 0.0 110 -Hold }
     Invoke-CrossFade $false
   }
 }
@@ -943,6 +1044,23 @@ function New-TextButton {
   $button.HorizontalAlignment = 'Left'
   [void](Apply-FlatStyle $button)
   return $button
+}
+
+# The send control is a paper plane, not the "up arrow" the state document carries as text: a
+# glyph at 14px reads as "scroll up", and it would also depend on the host's font. Feather's
+# "send" polygon (24x24): nose at the top right, folded tail on the lower left.
+function New-SendPlaneIcon {
+  param([double]$Size = 15)
+  $path = New-Object System.Windows.Shapes.Path
+  $path.Data = [System.Windows.Media.Geometry]::Parse('M 22,2 L 15,22 L 11,13 L 2,9 Z')
+  $path.Fill = ConvertTo-Brush '#FF2F6BFF'
+  $path.Stretch = [System.Windows.Media.Stretch]::Uniform
+  $path.Width = $Size
+  $path.Height = $Size
+  $path.HorizontalAlignment = 'Center'
+  $path.VerticalAlignment = 'Center'
+  $path.IsHitTestVisible = $false
+  return $path
 }
 
 function New-EntryView {
@@ -1082,6 +1200,7 @@ function New-EntryView {
   $send.Padding = New-Object System.Windows.Thickness 0
   $send.Tag = $Key
   [void](Apply-FlatStyle $send)
+  $send.Content = (New-SendPlaneIcon 15)
   [System.Windows.Controls.Grid]::SetColumn($send, 1)
   [void]$inputGrid.Children.Add($send)
   $inputGrid.Visibility = 'Collapsed'
@@ -1490,7 +1609,9 @@ function Update-EntryView {
   Set-ChipStyle $View.ChipBorder $View.ChipText $state
   $View.Close.Content = $script:Labels.close
   $View.Ack.Content = $script:Labels.ack
-  $View.Send.Content = $script:Labels.send
+  # The button carries a paper-plane icon; the label only remains as its accessible/diagnostic name
+  # (UI Automation used to find the send button by its arrow text).
+  [System.Windows.Automation.AutomationProperties]::SetName($View.Send, [string]$script:Labels.send)
   $View.Placeholder.Text = $script:Labels.placeholder
 
   $hint = ''
@@ -1581,6 +1702,21 @@ function Sync-Entries {
       }
     }
     $script:PrevStates[$key] = $state
+    # A row in the running group keeps its slot for the whole turn. The host keeps its entries
+    # sorted by "last activity", and a session that is outputting produces an event every few
+    # hundred ms -- re-sorting on every one of those made the rows jump around while they ran.
+    # A turn is placed ONCE, when it starts (first time this row is seen running in this turn),
+    # and the slot is released when the row goes idle (i.e. the turn is over).
+    if ($state -eq 'idle') {
+      $script:TurnStartSeq.Remove($key)
+    } elseif ($state -eq 'running' -and -not $script:TurnStartSeq.ContainsKey($key)) {
+      $script:NextTurnSeq++
+      $script:TurnStartSeq[$key] = $script:NextTurnSeq
+    }
+  }
+  # Forget slots of rows that left the document (session closed / entry dropped).
+  foreach ($key in @($script:TurnStartSeq.Keys)) {
+    if (-not $data.ContainsKey($key)) { $script:TurnStartSeq.Remove($key) }
   }
 
   $buckets = @{ '-1' = New-Object System.Collections.ArrayList; '0' = New-Object System.Collections.ArrayList; '1' = New-Object System.Collections.ArrayList; '2' = New-Object System.Collections.ArrayList; '3' = New-Object System.Collections.ArrayList }
@@ -1593,6 +1729,15 @@ function Sync-Entries {
     $rank = Get-EntryRank $state $unread $false
     if ($null -eq $rank) { continue }
     [void]$buckets[[string]$rank].Add($key)
+  }
+
+  # Within the running group the order is the turn's own slot (newest turn on top), not the
+  # host's recency sort -- that is what keeps the rows from shuffling while they output.
+  $runningKeys = @($buckets['3'])
+  if ($runningKeys.Count -gt 1) {
+    $sortedRunning = $runningKeys | Sort-Object -Property @{ Expression = { $slot = $script:TurnStartSeq[[string]$_]; if ($null -eq $slot) { [long]0 } else { [long]$slot } }; Descending = $true }
+    $buckets['3'] = New-Object System.Collections.ArrayList
+    foreach ($key in $sortedRunning) { [void]$buckets['3'].Add($key) }
   }
 
   # One section per visual group: pending (approval + error), running, then completed-unread.
@@ -1802,7 +1947,10 @@ function Apply-State {
       $opacity = [double]$windowState.opacity
       if ($opacity -lt 0) { $opacity = 0 }
       if ($opacity -gt 1) { $opacity = 1 }
-      $window.Opacity = $opacity
+      # The window opacity is animated around every open/close; writing it here while that runs
+      # would cut the fade short (and look like a flash), so only remember the target.
+      $script:WindowTargetOpacity = $opacity
+      if (-not $script:WindowFading) { $window.Opacity = $opacity }
     }
   }
   if ($window.Visibility -ne 'Visible') { $window.Visibility = 'Visible' }

@@ -23,7 +23,7 @@ import { fileURLToPath } from 'node:url'
 const OWNER = 'y1s2y3'
 const NAME = 'dsh-floating-ball'
 const BRANCH = 'main'
-const VERSION = 'v1.0.4'
+const VERSION = 'v1.0.5'
 const ROOT = path.dirname(path.dirname(fileURLToPath(import.meta.url)))
 
 const token = process.env.GH_TOKEN || (() => {
@@ -98,15 +98,15 @@ console.log('blobs uploaded:', treeItems.length)
 // 3) tree + commit
 const tree = await must('POST', `/repos/${OWNER}/${NAME}/git/trees`, { tree: treeItems })
 const commit = await must('POST', `/repos/${OWNER}/${NAME}/git/commits`, {
-  message: `release: ${VERSION} — 修复「浮球被其他应用挡住」（置顶带看门狗）
+  message: `release: ${VERSION} — 开合过渡动效、运行中条目稳定排序、发送改纸飞机
 
-- 根因：Windows 的“置顶”是置顶带（band）而不是属性；窗口可保住 WS_EX_TOPMOST 位却掉出带里，
-  被最大化窗口盖住且不会自己回来。v2 重写时丢了上游引擎的看门狗与“改窗口样式后重设”的逻辑
-- ball-v2.ps1：每次改窗口扩展样式后立刻 SetWindowPos(HWND_TOPMOST)；加回 1.5s z 序看门狗
-  （只在“可见且非置顶的窗口”压在球上方时拉回，不跟别的置顶窗互抢），修复时写 ball-v2.log
-- floating-ball-v2.js：每次拉起球都重新物化脚本，修“改脚本重启仍是旧脚本”的缓存坑
-- deploy.mjs：v2 感知（两脚本预检、重启后按 sha1 核对内容、轮询新的启动行、覆盖旧宿主缓存的物化文件）
-- 版本 1.0.4` ,
+- 开合面板改成窗口级淡入淡出：窗口先变全透明、在不可见状态下换尺寸，再整体淡入
+  （开 150ms；关 110ms + 130ms），消掉透明分层窗口 resize 的单帧闪；状态轮询在动画
+  期间不再抢写 Window.Opacity（否则会把淡入掐断）
+- “运行中”条目每轮只分配一次显示槽位（idle 释放），输出过程中不再按“最后活动时间”
+  来回跳；新一轮开始时排到最上面
+- 发送按钮由“↑”文字改成矢量纸飞机图标（Path 绘制，不依赖字体），宿主文案保留为无障碍名称
+- 版本 1.0.5` ,
   tree: tree.sha,
   parents: [refSha]
 })
@@ -123,7 +123,7 @@ if (tagRef.status === 200) {
 } else {
   const tagObject = await must('POST', `/repos/${OWNER}/${NAME}/git/tags`, {
     tag: VERSION,
-    message: `dsh-floating-ball ${VERSION}：修复置顶（topmost band 看门狗 + 部署链路）`,
+    message: `dsh-floating-ball ${VERSION}：开合过渡动效 + 运行中条目稳定排序 + 纸飞机发送图标`,
     object: commit.sha,
     type: 'commit'
   })
@@ -139,7 +139,15 @@ const releaseBody = [
   '球就是蓝色并缓慢呼吸，安静下来就是跑完了**。展开面板后每条会话自带输入框与卡片，可以直接在球上回话、',
   '批准、答问题、开新会话。',
   '',
-  '### 本版修复（v1.0.3 → v1.0.4）',
+  '### 本版新增（v1.0.4 → v1.0.5）',
+  '- **开合面板的过渡动效**：窗口先变全透明，在不可见状态下换尺寸，再整体淡入（开 150ms；关 110ms + 130ms）。',
+  '  这同时消掉了透明分层窗口 resize 时那一下“闪”——之前靠在窗口内部切显示/隐藏来盖，压不住那一帧。',
+  '- **“运行中”条目不再来回跳**：宿主原本按“最后活动时间”排序，流式输出时每几百毫秒就换位；',
+  '  现在每一轮只在开始时分一个显示槽位（轮结束才释放），“运行中”分组按槽位排——新一轮排到最上面，',
+  '  输出过程中保持不动。',
+  '- **发送按钮改成纸飞机图标**：矢量绘制、不依赖字体，悬停/禁用跟着按钮变淡；原来的“↑”文案保留为无障碍名称。',
+  '',
+  '### v1.0.4 修复（历史）',
   '- **修「球被其他应用挡住」**：Windows 的“置顶”是置顶带（band）而不是一个属性 —— 窗口可以保住',
   '  `WS_EX_TOPMOST` 位却掉出带里，这时它就是个普通窗口，会被最大化窗口盖住，而且不会自己回来。',
   '  v2 重写时丢了上游引擎的补救逻辑，本次加回：每次改窗口扩展样式后立刻 `SetWindowPos(HWND_TOPMOST)`，',
